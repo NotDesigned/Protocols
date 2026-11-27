@@ -4,16 +4,18 @@
 
 ### 环境镜像构建与国内云内网源
 
-在阿里云 PAI 等国内云端执行器上通过 `ml-exp` 构建环境镜像（如 `Docker/Dockerfile.pai`）时，**不要直接用 `uv sync --locked` 从默认源拉取依赖，也不要把 PyTorch 源和内网源混用 `--index-strategy unsafe-best-match`**：
+在阿里云 PAI 等国内云端执行器上通过 `ml-exp` 构建环境镜像（如 `Docker/Dockerfile.pai`）时，**不要直接用 `uv sync --locked` 从默认源拉取依赖，也不要把公网 `mirrors.aliyun.com` 当成内网源使用**：
 
-- **原因**：
-  1. `uv.lock` 会硬编码 `https://files.pythonhosted.org/packages/...` 的下载 URL；在 PAI 构建器内跨境直连 PyPI 往往只有 ~300 kB/s，导致 `nvidia-*-cu12` / `triton` 等数 GB wheel 下载耗时数十分钟。
-  2. 若混用 `--index https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match`，`uv` 会从 PyTorch 索引解析 `nvidia-*-cu12` 并重定向到 `https://pypi.nvidia.com/...`，在国内云环境中极易超时失败。
-- **推荐做法**：保留 `pyproject.toml` 与 `uv.lock` 作为唯一依赖真相源，但在云端构建用 Dockerfile 中**拆分 `torch` 与其余依赖**、全部保留 `--require-hashes`：
-  1. 将 `apt` 源切换为云内网镜像（注意 Debian 12+ 使用 `/etc/apt/sources.list.d/debian.sources` 而不仅是 `/etc/apt/sources.list`），安装 `uv` 时指定内网 PyPI 镜像（如 `https://mirrors.aliyun.com/pypi/simple/`）；
-  2. 先用 `uv export --locked --no-dev --no-emit-project --no-annotate --no-header` 导出精确锁定版本与 `--hash=sha256:...`（剥离硬编码的 `files.pythonhosted.org` URL），按块拆成 `torch` 与其余全部依赖两份清单；
-  3. 分别执行 `uv pip install --require-hashes --no-deps --default-index https://download.pytorch.org/whl/cu128 -r req_torch.txt` 与 `uv pip install --require-hashes --no-deps --default-index https://mirrors.aliyun.com/pypi/simple/ -r req_rest.txt`，确保 `nvidia-*-cu12` / `triton` 等大体积 wheel **严格只走内网 PyPI 镜像**，绝不触发 `pypi.nvidia.com`。
-- **验收**：构建前先在本地对空 venv 分别跑 `uv pip install --dry-run --require-hashes --no-deps ...` 验证解析无误；构建日志中观察到下载速度显著异常（如 <1 MB/s）或指向 `pypi.nvidia.com` 时应立即中止并排查。
+- **原因（实测）**：
+  1. `uv.lock` 会硬编码 `https://files.pythonhosted.org/packages/...` 的下载 URL；在 PAI 构建器内跨境直连 PyPI 往往只有 ~300 kB/s。
+  2. `mirrors.aliyun.com` 走的是**公网 NAT**，在 PAI DSW 上总带宽可能被限在 ~1.8 MB/s（3.1 GiB 依赖需 ~28 分钟，容易撞 42 分钟 DSW 构建超时）；而 **`http://mirrors.cloud.aliyuncs.com`** 才是**阿里云 VPC 内网源**（实测 15+ MB/s，17 MiB 依赖仅 1.16s）。
+  3. 若混用 `--index https://download.pytorch.org/whl/cu128 --index-strategy unsafe-best-match`，`uv` 会把 `nvidia-*-cu12` 重定向到 `https://pypi.nvidia.com/...` 导致超时。
+- **推荐做法**：
+  1. **优先使用真正的 VPC 内网源**：`apt`（含 Debian 12+ 的 `/etc/apt/sources.list.d/debian.sources`）和 PyPI 优先探测 **`http://mirrors.cloud.aliyuncs.com`**，不可达再回退 `https://mirrors.aliyun.com`。
+  2. **从零构建时拆分 `torch` 与其余依赖（保留 `--require-hashes`）**：用 `uv export --locked --no-dev --no-emit-project --no-annotate --no-header` 剥离硬编码 URL，拆出 `torch`（单独走 PyTorch 源 `--no-deps`）与其余全部依赖（严格只走内网 PyPI `--no-deps`，绝不触碰 `pypi.nvidia.com`）。
+  3. **增量分层复用**：如果仓库同项目已有发布在目标 registry（如 `docker.io/adscn/ml-exp@sha256:...`）且包含相同 CUDA/PyTorch/Triton 大层的已验证镜像，优先 `FROM` 该 digest 仅安装差异小包，既避免重下数 GB CUDA wheel，也让 `docker push` 命中 `Layer already exists`。
+  4. **构建末加 import 冒烟检查**：在 Dockerfile 最后执行 `python -c "import torch, triton, ..."`，第一时间暴露子依赖版本冲突（例如 `transformers` 对 `huggingface-hub` 的版本约束）。
+- **验收**：构建前在本地对空 venv 跑 `--dry-run` 验证；构建日志中观察到下载速度显著异常（如 <1 MB/s）或指向 `pypi.nvidia.com` 时应立即中止并排查。
 
 ### 数据准备
 
