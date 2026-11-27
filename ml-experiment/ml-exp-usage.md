@@ -20,3 +20,16 @@
 ### 数据准备
 
 `ml-exp` 虽然支持手动分片数据上传，但是速度受限于 P2P / 中继链路。可以先测试在代码内直接下载数据到远端存储的可行性与速度，再考虑利用 `ml-exp` 将数据上传到远端存储。
+
+### 资源调度与闲时算力（PAI `--allocation`）
+
+在阿里云 PAI 等集群上提交多组实验时，应主动利用**闲时资源**提高并行吞吐，避免因配置写死 `guaranteed` 让集群空转：
+
+- **个人角色配额上限**：即使 `ml-exp backend --refresh <executor>` 显示整个 quota 仍有大量空闲卡，PAI 账号本身可能受角色上限约束（如 `Role PAI.AlgoDeveloper.GPU: 8`）。若在实验文件（如 `run.scheduling.allocation`）中写死 `"guaranteed"`，超出个人上限的任务就会一直卡在 `QUEUED`。
+- **三种分配模式选择**：
+  1. **`allow_idle`（推荐默认）**：同时使用保底配额与闲时资源，可突破单人保底卡数上限实现大规模并行；存在被抢占风险，因此**必须定期保存 checkpoint 并支持通过 `RESUME_DIR` 断点续训**。
+  2. **`idle_only`**：仅使用闲时资源，不占用保底配额，适合非紧急扫参和大批量消融。
+  3. **`guaranteed`**：仅用于不可接受抢占、且在个人保底卡数上限内的关键长程任务；**不要**在通用实验模板里默认写死 `guaranteed`。
+- **实操提示**：
+  - 提交前用 `ml-exp backend --refresh <executor>` 查看集群实时余量，按需申请多卡（如 4× H200 配合 `torchrun` DDP）缩短实验迭代周期。
+  - CLI 参数 `--allocation allow_idle` 优先级高于 `--file` 中的 `scheduling.allocation`；非交互式取消任务需加 `--yes`（`ml-exp cancel --yes ...`）。
