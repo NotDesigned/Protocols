@@ -34,3 +34,14 @@
 - **实操提示**：
   - 提交前用 `ml-exp backend --refresh <executor>` 查看集群实时余量，按需申请多卡（如 4× H200 配合 `torchrun` DDP）缩短实验迭代周期。
   - CLI 参数 `--allocation allow_idle` 优先级高于 `--file` 中的 `scheduling.allocation`；非交互式取消任务需加 `--yes`（`ml-exp cancel --yes ...`）。
+
+### 提交前的算子优化与吞吐预检
+
+在向云端多卡集群提交新的模型结构或中大规模训练配置前，**先在本地单卡做几步 `fwd+bwd` 吞吐与显存剖析，检查是否存在明显的算子或实现优化空间后再提交配置**，避免把云端算力浪费在低效原型上：
+
+- **重点排查项**：
+  1. **消除 Python 逐块／逐槽位循环**：排查热点路径中可向量化（如 `scatter_reduce`、4D 批量矩阵乘）或可合并更新粒度的 Python 内层循环。
+  2. **精度与 Tensor Core / Cube 对齐**：确认核心读写与 GEMM 走 `bf16`/`fp16` 矩阵引擎而非意外退化为 `fp32` 向量计算，仅在数值敏感的小维度（如小矩阵求逆、归一化、softmax 归约）保留 `fp32`。
+  3. **消除冗余投影与巨型中间张量**：检查是否可复用已有低秩投影、裁剪冗余通道，或用融合／分块算子（如 Triton/FLA kernel、分块交叉熵、融合 RMSNorm/SwiGLU）替代显式展开巨型中间张量。
+  4. **显存与 `micro_batch_size` 对齐**：在严格保持 `global_batch_size` 与 `tokens_per_step` 不变的前提下，结合目标卡显存容量调优 `micro_batch_size`，避免大显存卡（如 H200）因过小 micro-batch 受限于 kernel launch 开销。
+- **验收**：以同参数规模基线为锚点，本地实测 5–10 步 `fwd+bwd` 的 `step_time`、`tok/s` 与 `peak_mem_gb`；若新结构明显慢于基线且仍有算子优化空间，先完成优化并通过数值等价性单测后再提交云端正式训练。
